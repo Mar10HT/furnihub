@@ -17,6 +17,10 @@ class EmptyCart(CheckoutError):
     pass
 
 
+class IdempotencyConflict(CheckoutError):
+    """The same Idempotency-Key was already used for a different cart."""
+
+
 class ProductUnavailable(CheckoutError):
     def __init__(self, unavailable):
         self.unavailable = unavailable  # [{"variant": id, "reason": "..."}]
@@ -30,11 +34,11 @@ class InsufficientStock(CheckoutError):
 
 
 __all__ = ["checkout", "CheckoutError", "EmptyCart", "InsufficientStock",
-           "ProductUnavailable", "PaymentFailed"]
+           "ProductUnavailable", "IdempotencyConflict", "PaymentFailed"]
 
 
 @transaction.atomic
-def checkout(cart_id, email, payment_token, gateway=None):
+def checkout(cart_id, email, payment_token, gateway=None, idempotency_key=None):
     """Turn a cart into a paid order, all or nothing.
 
     1. Lock the cart row, so a double submit of the same cart serialises.
@@ -44,8 +48,20 @@ def checkout(cart_id, email, payment_token, gateway=None):
     3. Verify stock against the *locked* values; raise before touching anything.
     4. Decrement stock, create the order, charge. Any exception (including a
        declined payment) rolls the whole transaction back, stock included.
+
+    Idempotency: with an `idempotency_key`, a retry (timeout, double click) returns the
+    order the first request created (`order.replayed = True`) and charges nothing. The
+    cart lock makes a concurrent duplicate wait for the first request, then see its
+    order. A failed attempt leaves no order behind, so retrying with the same key works.
     """
     cart = Cart.objects.select_for_update().get(pk=cart_id)
+    if idempotency_key:
+        previous = Order.objects.filter(idempotency_key=idempotency_key).first()
+        if previous:
+            if previous.cart_id != cart.pk:
+                raise IdempotencyConflict("Idempotency-Key was already used with a different cart")
+            previous.replayed = True
+            return previous
     items = list(cart.items.order_by("variant_id"))
     if not items:
         raise EmptyCart("Cart is empty")
@@ -76,7 +92,10 @@ def checkout(cart_id, email, payment_token, gateway=None):
     if shortages:
         raise InsufficientStock(shortages)
 
-    order = Order.objects.create(email=email, status=Order.Status.PENDING)
+    order = Order.objects.create(
+        email=email, status=Order.Status.PENDING,
+        idempotency_key=idempotency_key or None, cart_id=cart.pk,
+    )
     total = Decimal("0")
     order_items = []
     for vid, qty in wanted.items():
@@ -97,4 +116,5 @@ def checkout(cart_id, email, payment_token, gateway=None):
 
     # Only what was charged: an item added from another tab meanwhile stays in the cart.
     cart.items.filter(pk__in=[i.pk for i in items]).delete()
+    order.replayed = False
     return order

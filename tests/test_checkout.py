@@ -251,3 +251,113 @@ def test_opposite_variant_orders_do_not_deadlock(make_product):
     [t.join() for t in threads]
     assert errors == []
     assert Variant.objects.get(pk=a.pk).stock == 38 and Order.objects.count() == 12
+
+
+# ---- idempotency key ---------------------------------------------------------------
+
+class CountingGateway:
+    def __init__(self):
+        self.charges = 0
+
+    def charge(self, amount, token):
+        from orders.payments import PaymentResult
+        self.charges += 1
+        return PaymentResult(reference=f"ref{self.charges}")
+
+
+def test_retry_with_same_key_returns_same_order_and_charges_once(make_product):
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 2))
+    gw = CountingGateway()
+    first = checkout(cart.id, "x@y.com", "tok_ok", gateway=gw, idempotency_key="k-1")
+    again = checkout(cart.id, "x@y.com", "tok_ok", gateway=gw, idempotency_key="k-1")
+    assert (first.replayed, again.replayed) == (False, True)
+    assert first.pk == again.pk and gw.charges == 1 and Order.objects.count() == 1
+    v.refresh_from_db()
+    assert v.stock == 3  # decremented once
+
+
+def test_without_key_a_second_checkout_still_fails_as_before(make_product):
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 1))
+    checkout(cart.id, "x@y.com", "tok_ok")
+    with pytest.raises(EmptyCart):
+        checkout(cart.id, "x@y.com", "tok_ok")
+
+
+def test_same_key_with_another_cart_is_a_conflict(make_product):
+    from orders.services import IdempotencyConflict
+    v = make_product(stock=5).variants.get()
+    checkout(cart_with((v, 1)).id, "x@y.com", "tok_ok", idempotency_key="k-2")
+    with pytest.raises(IdempotencyConflict):
+        checkout(cart_with((v, 1)).id, "x@y.com", "tok_ok", idempotency_key="k-2")
+    v.refresh_from_db()
+    assert v.stock == 4
+
+
+def test_failed_attempt_can_be_retried_with_the_same_key(make_product):
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 1))
+    with pytest.raises(PaymentFailed):
+        checkout(cart.id, "x@y.com", "tok_fail", idempotency_key="k-3")
+    order = checkout(cart.id, "x@y.com", "tok_ok", idempotency_key="k-3")
+    assert order.status == Order.Status.PAID and Order.objects.count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_duplicate_requests_create_one_order(make_product):
+    """Double click / client retry racing the original: one order, one charge."""
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 1))
+    gw = CountingGateway()
+    results, errors, barrier = [], [], threading.Barrier(6)
+
+    def go():
+        try:
+            barrier.wait()
+            results.append(checkout(cart.id, "x@y.com", "tok_ok", gateway=gw, idempotency_key="dup"))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+        finally:
+            db.connections.close_all()
+
+    threads = [threading.Thread(target=go) for _ in range(6)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == [] and len({o.pk for o in results}) == 1
+    assert sum(not o.replayed for o in results) == 1 and gw.charges == 1
+    assert Variant.objects.get(pk=v.pk).stock == 4
+
+
+def test_api_replay_returns_200_with_the_same_order(make_product):
+    v = make_product(prices=(80,), stock=4).variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 1}, format="json")
+    body = {"email": "a@b.com", "payment_token": "tok_ok"}
+    url = f"/api/carts/{cart_id}/checkout/"
+
+    first = c.post(url, body, format="json", HTTP_IDEMPOTENCY_KEY="abc-123")
+    replay = c.post(url, body, format="json", HTTP_IDEMPOTENCY_KEY="abc-123")
+
+    assert first.status_code == 201 and "Idempotent-Replayed" not in first
+    assert replay.status_code == 200 and replay["Idempotent-Replayed"] == "true"
+    assert replay.json()["public_id"] == first.json()["public_id"]
+    assert Order.objects.count() == 1
+
+
+def test_api_key_reused_with_another_cart_is_409_and_bad_key_is_400(make_product):
+    v = make_product(stock=9).variants.get()
+    c = APIClient()
+    body = {"email": "a@b.com", "payment_token": "tok_ok"}
+
+    def new_cart():
+        cid = c.post("/api/carts/").json()["id"]
+        c.post(f"/api/carts/{cid}/items/", {"variant": v.id, "quantity": 1}, format="json")
+        return cid
+
+    c.post(f"/api/carts/{new_cart()}/checkout/", body, format="json", HTTP_IDEMPOTENCY_KEY="same")
+    r = c.post(f"/api/carts/{new_cart()}/checkout/", body, format="json", HTTP_IDEMPOTENCY_KEY="same")
+    assert r.status_code == 409
+    r = c.post(f"/api/carts/{new_cart()}/checkout/", body, format="json", HTTP_IDEMPOTENCY_KEY="x" * 300)
+    assert r.status_code == 400

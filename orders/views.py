@@ -11,7 +11,14 @@ from .serializers import (
     CheckoutSerializer,
     OrderSerializer,
 )
-from .services import EmptyCart, InsufficientStock, PaymentFailed, ProductUnavailable, checkout
+from .services import (
+    EmptyCart,
+    IdempotencyConflict,
+    InsufficientStock,
+    PaymentFailed,
+    ProductUnavailable,
+    checkout,
+)
 
 
 class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -50,8 +57,16 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
         s = CheckoutSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         cart = self.get_object()  # 404 for unknown or malformed ids
+        key = request.headers.get("Idempotency-Key")
+        if key is not None and not 1 <= len(key) <= 255:
+            return Response({"detail": "Idempotency-Key must be 1-255 characters"},
+                            status=status.HTTP_400_BAD_REQUEST)
         try:
-            order = checkout(cart.pk, s.validated_data["email"], s.validated_data["payment_token"])
+            order = checkout(cart.pk, s.validated_data["email"], s.validated_data["payment_token"],
+                             idempotency_key=key)
+        except (IdempotencyConflict, IntegrityError) as exc:  # IntegrityError: parallel use of one key
+            detail = str(exc) if isinstance(exc, IdempotencyConflict) else "Idempotency-Key is already in use"
+            return Response({"detail": detail}, status=status.HTTP_409_CONFLICT)
         except EmptyCart as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except ProductUnavailable as exc:
@@ -66,7 +81,10 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
             )
         except PaymentFailed as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_402_PAYMENT_REQUIRED)
-        return Response(OrderSerializer(order).data, status=status.HTTP_201_CREATED)
+        data = OrderSerializer(order).data
+        if order.replayed:  # same request seen before: same answer, nothing charged again
+            return Response(data, status=status.HTTP_200_OK, headers={"Idempotent-Replayed": "true"})
+        return Response(data, status=status.HTTP_201_CREATED)
 
 
 class OrderViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):

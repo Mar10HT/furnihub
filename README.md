@@ -1,5 +1,7 @@
 # furnihub
 
+[![CI](https://github.com/Mar10HT/furnihub/actions/workflows/ci.yml/badge.svg)](https://github.com/Mar10HT/furnihub/actions/workflows/ci.yml)
+
 A small furniture e-commerce backend: **catalog API, vendor imports, atomic checkout, AI-assisted
 product cleanup and sales reports.** Django + DRF + PostgreSQL, tested with pytest.
 
@@ -93,6 +95,13 @@ Import rules worth knowing:
 
 A declined card (token `tok_fail`, HTTP 402) rolls back the stock and the order too. Checkout also re-checks
 that every product is still active (409 otherwise) and only clears the cart items it charged for.
+
+**Idempotency.** Send an `Idempotency-Key` header and a retry (timeout, double click) returns the order the
+first request created instead of charging again. A parallel duplicate waits on the cart lock and then sees
+the first request's order; a failed attempt leaves no order, so retrying with the same key just works; the
+same key with a different cart is a 409. The key is optional: without it a second checkout of an emptied
+cart is still a 400. (`tests/test_checkout.py` includes a threaded duplicate-request test that fails when the
+cart lock is removed.)
 `tests/test_checkout.py` has a threaded test (10 buyers, 3 units → exactly 3 succeed, stock ends at
 0). I checked that test fails when the locks are removed, so it does detect the race.
 
@@ -103,6 +112,9 @@ curl -X POST localhost:8000/api/carts/<id>/items/ -H 'Content-Type: application/
 curl -X POST localhost:8000/api/carts/<id>/checkout/ -H 'Content-Type: application/json' \
      -d '{"email": "me@example.com", "payment_token": "tok_ok"}'   # tok_fail = declined card
 # the response carries a `public_id`; GET /api/orders/<public_id>/ (orders are not listable or guessable)
+# retry-safe: repeat the same call with the same header and you get the same order (HTTP 200,
+# `Idempotent-Replayed: true`), no second charge:
+#   -H 'Idempotency-Key: 5b0e7c6e-0d0e-4a0b-9c52-1f6d8a7f9a11'
 ```
 
 ### 4. AI cleanup (Claude)
@@ -142,7 +154,7 @@ statement). Pending orders are not counted as revenue; money is returned as stri
   `(order status, created_at)`; unique `(vendor, sku)` and `(product, sku)` power the importer's upsert.
 - **No N+1:** listing annotates min/max price and stock in one query with `select_related`; detail uses
   `prefetch_related`. Tests assert the query count is constant as the catalog grows.
-- **Tests:** `pytest` → 97 tests covering the importer (idempotency, invalid rows, batching, JSON,
+- **Tests:** `pytest` → 104 tests covering the importer (idempotency, invalid rows, batching, JSON,
   Celery), checkout (success, insufficient stock, payment failure, concurrency, HTTP codes), the AI
   endpoint with a mocked Anthropic client, the catalog API and the reports.
 
@@ -163,8 +175,8 @@ under `IMPORT_DIR`; one pending AI draft per product is enforced by a partial un
 - Products or variants that disappear from a vendor file are not deactivated or zeroed (the import is an
   upsert, not a mirror). A "sync" mode would be the next step. The import also writes the file's absolute
   `stock`, so units sold since the file was produced are restocked; a delta policy would be safer.
-- A second checkout of an already-paid cart returns 400 "Cart is empty" instead of the original order;
-  an idempotency key would make client retries seamless.
+- The idempotency key is optional and is not bound to the request body (only to the cart). Stripe-style
+  fingerprinting of the payload, and expiring old keys, would be the next step.
 - JSON feeds are read whole (CSV/TSV stream); use JSON Lines/`ijson` for very large JSON.
 - Carts are anonymous (UUID in the URL) and orders are read through an unguessable `public_id`; there is
   no customer auth, no throttling, and staff endpoints use DRF's default session/basic authentication.

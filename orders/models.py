@@ -31,6 +31,10 @@ class Order(models.Model):
 
     # Unguessable id used in the public URL; the integer pk is never exposed.
     public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    # Client-supplied Idempotency-Key: a retry of the same checkout returns this order
+    # instead of charging again. `cart_id` detects a key reused with another cart.
+    idempotency_key = models.CharField(max_length=255, null=True, blank=True, unique=True)
+    cart_id = models.UUIDField(null=True, blank=True, editable=False)
     email = models.EmailField()
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
