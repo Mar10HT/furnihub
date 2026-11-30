@@ -1,6 +1,7 @@
-from django.shortcuts import get_object_or_404
+from django.db import IntegrityError, transaction
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
+from rest_framework.generics import get_object_or_404
 from rest_framework.response import Response
 
 from .models import Cart, CartItem, Order
@@ -10,7 +11,7 @@ from .serializers import (
     CheckoutSerializer,
     OrderSerializer,
 )
-from .services import EmptyCart, InsufficientStock, PaymentFailed, checkout
+from .services import EmptyCart, InsufficientStock, PaymentFailed, ProductUnavailable, checkout
 
 
 class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.GenericViewSet):
@@ -25,10 +26,16 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
         s = AddItemSerializer(data=request.data)
         s.is_valid(raise_exception=True)
         # Setting (not adding) the quantity keeps the call idempotent.
-        CartItem.objects.update_or_create(
-            cart=cart, variant=s.validated_data["variant"],
-            defaults={"quantity": s.validated_data["quantity"]},
-        )
+        for _ in range(2):  # a parallel identical request can win the insert race
+            try:
+                with transaction.atomic():
+                    CartItem.objects.update_or_create(
+                        cart=cart, variant=s.validated_data["variant"],
+                        defaults={"quantity": s.validated_data["quantity"]},
+                    )
+                break
+            except IntegrityError:
+                continue
         return Response(CartSerializer(self.get_object()).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["delete"], url_path=r"items/(?P<variant_id>\d+)")
@@ -41,11 +48,16 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
     def checkout(self, request, pk=None):
         s = CheckoutSerializer(data=request.data)
         s.is_valid(raise_exception=True)
-        get_object_or_404(Cart, pk=pk)
+        cart = self.get_object()  # 404 for unknown or malformed ids
         try:
-            order = checkout(pk, s.validated_data["email"], s.validated_data["payment_token"])
+            order = checkout(cart.pk, s.validated_data["email"], s.validated_data["payment_token"])
         except EmptyCart as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except ProductUnavailable as exc:
+            return Response(
+                {"detail": str(exc), "unavailable": exc.unavailable},
+                status=status.HTTP_409_CONFLICT,
+            )
         except InsufficientStock as exc:
             return Response(
                 {"detail": "Insufficient stock", "shortages": exc.shortages},
@@ -57,5 +69,8 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
 
 
 class OrderViewSet(mixins.RetrieveModelMixin, viewsets.GenericViewSet):
+    """Looked up by the unguessable `public_id` returned at checkout (no listing)."""
+
     queryset = Order.objects.prefetch_related("items")
     serializer_class = OrderSerializer
+    lookup_field = "public_id"

@@ -29,6 +29,8 @@ class Order(models.Model):
         PAID = "paid", "Paid"
         SHIPPED = "shipped", "Shipped"
 
+    # Unguessable id used in the public URL; the integer pk is never exposed.
+    public_id = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     email = models.EmailField()
     status = models.CharField(max_length=10, choices=Status.choices, default=Status.PENDING)
     total = models.DecimalField(max_digits=12, decimal_places=2, default=0)
@@ -51,9 +53,6 @@ class OrderItem(models.Model):
     name = models.CharField(max_length=255)
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
     quantity = models.PositiveIntegerField()
-
-    class Meta:
-        indexes = [models.Index(fields=["variant"], name="orderitem_variant_idx")]
 
     @property
     def line_total(self):

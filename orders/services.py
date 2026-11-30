@@ -3,7 +3,7 @@ from decimal import Decimal
 from django.db import transaction
 from django.db.models import F
 
-from catalog.models import Variant
+from catalog.models import Product, Variant
 
 from .models import Cart, Order, OrderItem
 from .payments import PaymentFailed, get_gateway
@@ -17,13 +17,20 @@ class EmptyCart(CheckoutError):
     pass
 
 
+class ProductUnavailable(CheckoutError):
+    def __init__(self, unavailable):
+        self.unavailable = unavailable  # [{"variant": id, "reason": "..."}]
+        super().__init__("Some items are no longer available")
+
+
 class InsufficientStock(CheckoutError):
     def __init__(self, shortages):
         self.shortages = shortages  # [{"variant": id, "sku": ..., "requested": n, "available": n}]
         super().__init__("Insufficient stock")
 
 
-__all__ = ["checkout", "CheckoutError", "EmptyCart", "InsufficientStock", "PaymentFailed"]
+__all__ = ["checkout", "CheckoutError", "EmptyCart", "InsufficientStock",
+           "ProductUnavailable", "PaymentFailed"]
 
 
 @transaction.atomic
@@ -52,6 +59,15 @@ def checkout(cart_id, email, payment_token, gateway=None):
         .order_by("id")
     }
 
+    # A product can be archived (or a variant deleted) after it was added to the cart.
+    unavailable = [
+        {"variant": vid, "reason": "not found" if vid not in variants else "not for sale"}
+        for vid in wanted
+        if vid not in variants or variants[vid].product.status != Product.Status.ACTIVE
+    ]
+    if unavailable:
+        raise ProductUnavailable(unavailable)
+
     shortages = [
         {"variant": vid, "sku": variants[vid].sku, "requested": qty, "available": variants[vid].stock}
         for vid, qty in wanted.items()
@@ -79,5 +95,6 @@ def checkout(cart_id, email, payment_token, gateway=None):
     order.status = Order.Status.PAID
     order.save(update_fields=["total", "payment_reference", "status"])
 
-    cart.items.all().delete()
+    # Only what was charged: an item added from another tab meanwhile stays in the cart.
+    cart.items.filter(pk__in=[i.pk for i in items]).delete()
     return order

@@ -119,11 +119,12 @@ def test_api_full_flow(make_product):
     r = c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 2}, format="json")
     assert r.status_code == 201 and r.json()["items"][0]["quantity"] == 2
 
-    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com"}, format="json")
+    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com", "payment_token": "tok_ok"}, format="json")
     assert r.status_code == 201
     order = r.json()
     assert order["status"] == "paid" and order["total"] == "160.00"
-    assert c.get(f"/api/orders/{order['id']}/").json()["items"][0]["sku"] == v.sku
+    assert "id" not in order  # the integer pk is never exposed
+    assert c.get(f"/api/orders/{order['public_id']}/").json()["items"][0]["sku"] == v.sku
 
 
 def test_api_insufficient_stock_returns_409(make_product):
@@ -131,7 +132,7 @@ def test_api_insufficient_stock_returns_409(make_product):
     c = APIClient()
     cart_id = c.post("/api/carts/").json()["id"]
     c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 5}, format="json")
-    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com"}, format="json")
+    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com", "payment_token": "tok_ok"}, format="json")
     assert r.status_code == 409
     assert r.json()["shortages"][0]["available"] == 1
 
@@ -154,3 +155,99 @@ def test_api_cannot_add_draft_product(make_product):
     cart_id = c.post("/api/carts/").json()["id"]
     r = c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 1}, format="json")
     assert r.status_code == 400
+
+
+# ---- found in review -----------------------------------------------------------
+
+def test_orders_cannot_be_read_by_guessing_ids(make_product):
+    v = make_product(stock=3).variants.get()
+    order = checkout(cart_with((v, 1)).id, "secret@x.com", "tok_ok")
+    c = APIClient()
+    assert c.get(f"/api/orders/{order.pk}/").status_code == 404           # sequential id
+    assert c.get("/api/orders/").status_code in (404, 405)                # no listing
+    assert c.get(f"/api/orders/{order.public_id}/").json()["email"] == "secret@x.com"
+
+
+def test_malformed_cart_id_is_404_not_500():
+    c = APIClient()
+    for url in ("/api/carts/nope/", "/api/carts/nope/checkout/"):
+        r = c.post(url, {"email": "a@b.com", "payment_token": "t"}, format="json") \
+            if url.endswith("checkout/") else c.get(url)
+        assert r.status_code == 404
+
+
+def test_product_archived_after_add_cannot_be_bought(make_product):
+    v = make_product(stock=3).variants.get()
+    cart = cart_with((v, 1))
+    v.product.status = "archived"
+    v.product.save()
+    from orders.services import ProductUnavailable
+
+    with pytest.raises(ProductUnavailable):
+        checkout(cart.id, "x@y.com", "tok_ok")
+    v.refresh_from_db()
+    assert v.stock == 3 and Order.objects.count() == 0
+
+    c = APIClient()
+    r = c.post(f"/api/carts/{cart.id}/checkout/", {"email": "a@b.com", "payment_token": "tok_ok"},
+               format="json")
+    assert r.status_code == 409 and r.json()["unavailable"][0]["variant"] == v.id
+
+
+def test_items_added_after_the_checkout_snapshot_are_not_deleted(make_product):
+    a = make_product(sku="A", stock=3).variants.get()
+    b = make_product(sku="B", stock=3).variants.get()
+    cart = cart_with((a, 1))
+
+    class AddsItemMidCheckout:
+        def charge(self, amount, token):
+            CartItem.objects.create(cart=cart, variant=b, quantity=1)  # "other tab"
+            from orders.payments import PaymentResult
+            return PaymentResult(reference="ref")
+
+    checkout(cart.id, "x@y.com", "tok_ok", gateway=AddsItemMidCheckout())
+    assert list(cart.items.values_list("variant_id", flat=True)) == [b.id]
+
+
+def test_payment_token_is_required(make_product):
+    v = make_product(stock=3).variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 1}, format="json")
+    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com"}, format="json")
+    assert r.status_code == 400 and "payment_token" in r.json()
+
+
+def test_multi_variant_payment_failure_restores_everything(make_product):
+    a = make_product(sku="A", stock=5).variants.get()
+    b = make_product(sku="B", stock=5).variants.get()
+    cart = cart_with((a, 2), (b, 3))
+    with pytest.raises(PaymentFailed):
+        checkout(cart.id, "x@y.com", "tok_fail")
+    a.refresh_from_db(), b.refresh_from_db()
+    assert (a.stock, b.stock) == (5, 5) and cart.items.count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_opposite_variant_orders_do_not_deadlock(make_product):
+    """Carts listing the same variants in opposite order must still all complete."""
+    a = make_product(sku="A", stock=50).variants.get()
+    b = make_product(sku="B", stock=50).variants.get()
+    carts = [cart_with((a, 1), (b, 1)).id if i % 2 else cart_with((b, 1), (a, 1)).id
+             for i in range(12)]
+    errors, barrier = [], threading.Barrier(len(carts))
+
+    def buy(cid):
+        try:
+            barrier.wait()
+            checkout(cid, "x@y.com", "tok_ok")
+        except Exception as exc:  # noqa: BLE001 - any failure is a test failure
+            errors.append(repr(exc))
+        finally:
+            db.connections.close_all()
+
+    threads = [threading.Thread(target=buy, args=(c,)) for c in carts]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert errors == []
+    assert Variant.objects.get(pk=a.pk).stock == 38 and Order.objects.count() == 12

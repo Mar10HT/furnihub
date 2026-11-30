@@ -33,7 +33,7 @@ class AddItemSerializer(serializers.Serializer):
 
 class CheckoutSerializer(serializers.Serializer):
     email = serializers.EmailField()
-    payment_token = serializers.CharField(default="tok_ok")
+    payment_token = serializers.CharField()  # provider token; fake gateway: tok_ok / tok_fail
 
 
 class OrderItemSerializer(serializers.ModelSerializer):
@@ -47,4 +47,4 @@ class OrderSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Order
-        fields = ["id", "email", "status", "total", "payment_reference", "created_at", "items"]
+        fields = ["public_id", "email", "status", "total", "payment_reference", "created_at", "items"]
