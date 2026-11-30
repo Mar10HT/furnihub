@@ -15,12 +15,14 @@ import json
 
 import anthropic
 from django.conf import settings
+from django.utils.html import strip_tags
 
 from catalog.models import Product
 
 from .models import ProductDraft
 
 MAX_DESCRIPTION = 1200
+REQUEST_TIMEOUT = 60.0  # seconds; the SDK default (10 min) could pin a worker for ages
 
 SYSTEM_PROMPT = """You clean up furniture catalog entries for an online store.
 
@@ -80,7 +82,9 @@ class AIUnavailable(Exception):
 def get_client():
     if not settings.ANTHROPIC_API_KEY:
         raise AIUnavailable("ANTHROPIC_API_KEY is not configured")
-    return anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+    return anthropic.Anthropic(
+        api_key=settings.ANTHROPIC_API_KEY, timeout=REQUEST_TIMEOUT, max_retries=2
+    )
 
 
 def build_source(product):
@@ -98,9 +102,13 @@ def build_source(product):
 
 
 def known_categories():
-    return sorted(
-        c for c in Product.objects.exclude(category="").values_list("category", flat=True).distinct()
-    )[:100]
+    # order_by() matters: Product.Meta.ordering would add `id` to the SELECT and defeat DISTINCT.
+    return list(
+        Product.objects.exclude(category="")
+        .order_by("category")
+        .values_list("category", flat=True)
+        .distinct()[:100]
+    )
 
 
 def _parse(response):
@@ -118,25 +126,69 @@ def _parse(response):
     return validate_output(data)
 
 
+ATTRIBUTE_TEXT = ("material", "color", "style")
+ATTRIBUTE_NUMBERS = ("width_cm", "depth_cm", "height_cm")
+
+
+def clean_attributes(value):
+    """Whitelist the schema's keys and check types/ranges. Raises ValueError."""
+    if not isinstance(value, dict):
+        raise ValueError("attributes must be an object")
+    out = {}
+    for key in ATTRIBUTE_TEXT:
+        v = value.get(key)
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"attributes.{key} must be text or null")
+        out[key] = strip_tags(v).strip()[:60] if v else None
+    for key in ATTRIBUTE_NUMBERS:
+        v = value.get(key)
+        if v is not None:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v < 10000:
+                raise ValueError(f"attributes.{key} must be a number between 0 and 10000, or null")
+        out[key] = v
+    return out
+
+
+def clean_description(value):
+    if not isinstance(value, str):
+        raise ValueError("description must be text")
+    text = strip_tags(value).strip()  # plain text only: it ends up on the public product page
+    if not text:
+        raise ValueError("description is empty")
+    return text[:MAX_DESCRIPTION]
+
+
 def validate_output(data):
     """Defence in depth: the schema is enforced by the API, but never trust blindly."""
     try:
-        description = str(data["description"]).strip()
-        category = str(data["category"]).strip().lower()[:80]
-        attributes = dict(data["attributes"])
+        if not isinstance(data, dict):
+            raise ValueError("output is not an object")
+        if not isinstance(data.get("category"), str) or not data["category"].strip():
+            raise ValueError("category must be non-empty text")
+        issues = data.get("issues", [])
+        if not isinstance(issues, list) or not all(isinstance(i, str) for i in issues):
+            raise ValueError("issues must be a list of text")
         confidence = data.get("confidence", "")
-        issues = [str(i) for i in data.get("issues", [])]
-    except (KeyError, TypeError, ValueError) as exc:
-        raise AIError(f"Model output does not match the expected shape: {exc}") from exc
-    if not description or not category:
-        raise AIError("Model returned an empty description or category")
-    return {
-        "description": description[:MAX_DESCRIPTION],
-        "category": category,
-        "attributes": attributes,
-        "confidence": confidence if confidence in {"high", "medium", "low"} else "",
-        "issues": issues,
-    }
+        return {
+            "description": clean_description(data.get("description")),
+            "category": strip_tags(data["category"]).strip().lower()[:80],
+            "attributes": clean_attributes(data.get("attributes")),
+            "confidence": confidence if confidence in {"high", "medium", "low"} else "",
+            "issues": [strip_tags(i)[:300] for i in issues[:10]],
+        }
+    except ValueError as exc:
+        raise AIError(f"Model output rejected: {exc}") from exc
+
+
+def _data_block(payload):
+    """JSON for the user turn. `<`, `>` and `&` are escaped so vendor text can never
+    contain a literal closing </product_data> tag and break out of the data block."""
+    text = json.dumps(payload, ensure_ascii=False)
+    return (
+        "<product_data>\n"
+        + text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        + "\n</product_data>"
+    )
 
 
 def generate_draft(product):
@@ -150,9 +202,7 @@ def generate_draft(product):
             system=SYSTEM_PROMPT,
             messages=[{
                 "role": "user",
-                "content": "<product_data>\n"
-                + json.dumps(payload, ensure_ascii=False)
-                + "\n</product_data>",
+                "content": _data_block(payload),
             }],
             output_config={"effort": "low", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
             # If a safety classifier declines, the API retries on a fallback model.

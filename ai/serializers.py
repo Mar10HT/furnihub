@@ -1,6 +1,7 @@
 from rest_framework import serializers
 
 from .models import ProductDraft
+from .services import MAX_DESCRIPTION, clean_attributes, clean_description
 
 
 class ProductDraftSerializer(serializers.ModelSerializer):
@@ -22,6 +23,21 @@ class CreateDraftSerializer(serializers.Serializer):
 class ApproveSerializer(serializers.Serializer):
     """The reviewer may fix the AI's text before approving."""
 
-    description = serializers.CharField(required=False)
+    description = serializers.CharField(required=False, max_length=MAX_DESCRIPTION)
     category = serializers.CharField(required=False, max_length=80)
     attributes = serializers.DictField(required=False)
+
+    def validate_description(self, value):
+        try:
+            return clean_description(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
+
+    def validate_category(self, value):
+        return value.strip().lower()
+
+    def validate_attributes(self, value):
+        try:
+            return clean_attributes(value)
+        except ValueError as exc:
+            raise serializers.ValidationError(str(exc))
