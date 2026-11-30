@@ -31,6 +31,9 @@ class Product(models.Model):
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.ACTIVE)
     # Normalised attributes (material, style...). Filled by the AI approval flow.
     attributes = models.JSONField(default=dict, blank=True)
+    # Set when a human approves AI-cleaned content: vendor re-imports then leave
+    # name/description/category alone and only refresh variants (price, stock).
+    content_locked = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

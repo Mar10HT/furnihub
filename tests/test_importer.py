@@ -90,6 +90,7 @@ def test_celery_task_runs_import(vendor, tmp_path, settings):
     from catalog.tasks import import_vendor_file
 
     settings.CELERY_TASK_ALWAYS_EAGER = True
+    settings.IMPORT_DIR = tmp_path.resolve()
     result = import_vendor_file.delay(vendor.id, str(write(tmp_path, CSV)))
     assert result.get()["products"] == [2, 0]
     assert Product.objects.count() == 2
@@ -97,6 +98,106 @@ def test_celery_task_runs_import(vendor, tmp_path, settings):
 
 def test_command_async_flag_queues_task(tmp_path, settings):
     settings.CELERY_TASK_ALWAYS_EAGER = True
+    settings.IMPORT_DIR = tmp_path.resolve()
     out = StringIO()
     call_command("import_vendor", str(write(tmp_path, CSV)), "--vendor", "Async", "--async", stdout=out)
     assert "Queued import task" in out.getvalue() and Product.objects.count() == 2
+
+
+# ---- hardening (found in review) -------------------------------------------
+
+def test_weird_values_skip_only_their_row(vendor, tmp_path):
+    bad = HEADER + (
+        "N1,Nan,,c,active,N1-A,,,NaN,1\n"
+        "N2,Inf,,c,active,N2-A,,,Infinity,1\n"
+        "N3,Big,,c,active,N3-A,,,99999999.999,1\n"
+        "N4,Stock,,c,active,N4-A,,,10,99999999999\n"
+        "N5,Frac,,c,active,N5-A,,,10,3.9\n"
+        "N6,Nul\x00byte,,c,active,N6-A,,,10,1\n"
+        "OK,Good,,c,active,OK-A,,,10.50,2\n"
+    )
+    r = import_file(vendor, write(tmp_path, bad))
+    assert r.skipped == 5 and Product.objects.filter(sku__in=["OK", "N6"]).count() == 2
+    assert Product.objects.get(sku="N6").name == "Nulbyte"  # NUL stripped, not a DB error
+
+
+def test_overlong_sku_is_rejected_not_truncated(vendor, tmp_path):
+    r = import_file(vendor, write(tmp_path, HEADER + f"{'X' * 70},Name,,c,active,V,,,1,1\n"))
+    assert r.skipped == 1 and "sku longer" in r.errors[0] and Product.objects.count() == 0
+
+
+def test_json_with_numbers_bom_and_bad_rows(vendor, tmp_path):
+    vendor.file_format = "json"
+    vendor.save()
+    data = [{"sku": 123, "name": 456, "price": 9.5, "stock": 4, "category": 5}, "oops", [1]]
+    path = tmp_path / "v.json"
+    path.write_text(json.dumps(data), encoding="utf-8-sig")  # BOM
+    r = import_file(vendor, path)
+    assert (r.products_created, r.skipped) == (1, 2)
+    assert Product.objects.get().sku == "123"
+
+
+def test_reimport_keeps_status_and_curated_content(vendor, tmp_path):
+    path = write(tmp_path, CSV)
+    import_file(vendor, path)
+    p = Product.objects.get(sku="S1")
+    p.status = "archived"
+    p.description, p.category, p.content_locked = "AI clean", "sofas", True
+    p.save()
+    Variant.objects.filter(sku="S1-A").update(stock=0)
+
+    import_file(vendor, path)
+    p.refresh_from_db()
+    assert p.status == "archived"                      # vendor sync can't un-archive
+    assert (p.description, p.content_locked) == ("AI clean", True)
+    assert Variant.objects.get(sku="S1-A").stock == 4  # but prices/stock still sync
+    assert Product.objects.get(sku="T1").status == "active"
+
+
+def test_counts_are_exact_across_batch_boundaries(vendor, tmp_path):
+    rows = "".join(f"P1,Prod,,c,active,V{i},,,1.00,1\n" for i in range(4))
+    r = import_file(vendor, write(tmp_path, HEADER + rows), batch_size=2)
+    assert (r.products_created, r.products_updated, r.variants_created) == (1, 0, 4)
+
+
+def test_duplicate_variant_rows_are_reported(vendor, tmp_path):
+    dup = HEADER + "P1,Prod,,c,active,V1,,,1.00,1\nP1,Prod,,c,active,V1,,,2.00,5\n"
+    r = import_file(vendor, write(tmp_path, dup))
+    assert r.duplicates == 1 and Variant.objects.get().stock == 5
+
+
+def test_command_format_resolution_and_all_rows_skipped(tmp_path):
+    from django.core.management.base import CommandError
+
+    call_command("import_vendor", str(write(tmp_path, CSV)), "--vendor", "V")  # vendor = csv
+    tsv = write(tmp_path, CSV.replace(",", "\t"), "other.tsv")
+    out = StringIO()
+    call_command("import_vendor", str(tsv), "--vendor", "V", stdout=out)       # extension wins
+    assert "skipped: 0" in out.getvalue()
+    from catalog.models import Vendor
+    assert Vendor.objects.get(name="V").file_format == "csv"                   # not persisted
+    with pytest.raises(CommandError, match="Every row was skipped"):
+        call_command("import_vendor", str(tsv), "--vendor", "V", "--format", "csv")
+
+
+def test_command_rejects_non_utf8(tmp_path):
+    from django.core.management.base import CommandError
+
+    p = tmp_path / "latin.csv"
+    p.write_bytes((HEADER + "S9,Sof\xe1,,c,active,S9-A,,,1,1\n").encode("latin-1"))
+    with pytest.raises(CommandError, match="UTF-8"):
+        call_command("import_vendor", str(p), "--vendor", "V")
+
+
+def test_async_task_refuses_paths_outside_import_dir(vendor, tmp_path, settings):
+    from catalog.tasks import import_vendor_file
+
+    safe = tmp_path / "safe"
+    safe.mkdir()
+    settings.IMPORT_DIR = safe.resolve()
+    outside = write(tmp_path, CSV)
+    with pytest.raises(ValueError, match="outside the import directory"):
+        import_vendor_file(vendor.id, str(outside))
+    (safe / "link.csv").symlink_to(outside)
+    with pytest.raises(ValueError, match="outside"):
+        import_vendor_file(vendor.id, "link.csv")
