@@ -1,0 +1,83 @@
+from decimal import Decimal
+
+from django.db import transaction
+from django.db.models import F
+
+from catalog.models import Variant
+
+from .models import Cart, Order, OrderItem
+from .payments import PaymentFailed, get_gateway
+
+
+class CheckoutError(Exception):
+    pass
+
+
+class EmptyCart(CheckoutError):
+    pass
+
+
+class InsufficientStock(CheckoutError):
+    def __init__(self, shortages):
+        self.shortages = shortages  # [{"variant": id, "sku": ..., "requested": n, "available": n}]
+        super().__init__("Insufficient stock")
+
+
+__all__ = ["checkout", "CheckoutError", "EmptyCart", "InsufficientStock", "PaymentFailed"]
+
+
+@transaction.atomic
+def checkout(cart_id, email, payment_token, gateway=None):
+    """Turn a cart into a paid order, all or nothing.
+
+    1. Lock the cart row, so a double submit of the same cart serialises.
+    2. Lock the variant rows (`SELECT ... FOR UPDATE`) in id order. Two
+       checkouts competing for the same stock queue up instead of both
+       reading the same number, and the fixed order avoids deadlocks.
+    3. Verify stock against the *locked* values; raise before touching anything.
+    4. Decrement stock, create the order, charge. Any exception (including a
+       declined payment) rolls the whole transaction back, stock included.
+    """
+    cart = Cart.objects.select_for_update().get(pk=cart_id)
+    items = list(cart.items.order_by("variant_id"))
+    if not items:
+        raise EmptyCart("Cart is empty")
+
+    wanted = {i.variant_id: i.quantity for i in items}
+    variants = {
+        v.id: v
+        for v in Variant.objects.select_for_update(of=("self",))
+        .select_related("product")
+        .filter(id__in=wanted)
+        .order_by("id")
+    }
+
+    shortages = [
+        {"variant": vid, "sku": variants[vid].sku, "requested": qty, "available": variants[vid].stock}
+        for vid, qty in wanted.items()
+        if variants[vid].stock < qty
+    ]
+    if shortages:
+        raise InsufficientStock(shortages)
+
+    order = Order.objects.create(email=email, status=Order.Status.PENDING)
+    total = Decimal("0")
+    order_items = []
+    for vid, qty in wanted.items():
+        v = variants[vid]
+        Variant.objects.filter(pk=vid).update(stock=F("stock") - qty)
+        order_items.append(
+            OrderItem(order=order, variant=v, sku=v.sku, name=v.product.name,
+                      unit_price=v.price, quantity=qty)
+        )
+        total += v.price * qty
+    OrderItem.objects.bulk_create(order_items)
+
+    result = (gateway or get_gateway()).charge(total, payment_token)  # may raise PaymentFailed
+    order.total = total
+    order.payment_reference = result.reference
+    order.status = Order.Status.PAID
+    order.save(update_fields=["total", "payment_reference", "status"])
+
+    cart.items.all().delete()
+    return order

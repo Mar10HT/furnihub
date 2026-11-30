@@ -1,0 +1,156 @@
+import threading
+from decimal import Decimal
+
+import pytest
+from django import db
+from rest_framework.test import APIClient
+
+from catalog.models import Variant
+from orders.models import Cart, CartItem, Order
+from orders.services import EmptyCart, InsufficientStock, PaymentFailed, checkout
+
+pytestmark = pytest.mark.django_db
+
+
+def cart_with(*pairs):
+    cart = Cart.objects.create()
+    for variant, qty in pairs:
+        CartItem.objects.create(cart=cart, variant=variant, quantity=qty)
+    return cart
+
+
+def test_checkout_creates_paid_order_and_decrements_stock(make_product):
+    a = make_product(sku="A", prices=(100,), stock=5).variants.get()
+    b = make_product(sku="B", prices=(50,), stock=2).variants.get()
+    cart = cart_with((a, 2), (b, 1))
+
+    order = checkout(cart.id, "x@y.com", "tok_ok")
+
+    assert order.status == Order.Status.PAID
+    assert order.total == Decimal("250.00")
+    assert order.payment_reference.startswith("fake_")
+    assert order.items.count() == 2
+    a.refresh_from_db(), b.refresh_from_db()
+    assert (a.stock, b.stock) == (3, 1)
+    assert cart.items.count() == 0
+
+
+def test_order_items_snapshot_price(make_product):
+    v = make_product(prices=(100,), stock=5).variants.get()
+    order = checkout(cart_with((v, 1)).id, "x@y.com", "tok_ok")
+    v.price = 999
+    v.save()
+    assert order.items.get().unit_price == Decimal("100.00")
+
+
+def test_insufficient_stock_fails_cleanly(make_product):
+    a = make_product(sku="A", stock=5).variants.get()
+    b = make_product(sku="B", stock=1).variants.get()
+    cart = cart_with((a, 2), (b, 3))
+
+    with pytest.raises(InsufficientStock) as exc:
+        checkout(cart.id, "x@y.com", "tok_ok")
+
+    assert exc.value.shortages == [
+        {"variant": b.id, "sku": b.sku, "requested": 3, "available": 1}
+    ]
+    a.refresh_from_db(), b.refresh_from_db()
+    assert (a.stock, b.stock) == (5, 1)          # nothing was decremented
+    assert Order.objects.count() == 0            # no order left behind
+    assert cart.items.count() == 2               # cart is intact so the user can fix it
+
+
+def test_payment_failure_rolls_back_stock_and_order(make_product):
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 2))
+    with pytest.raises(PaymentFailed):
+        checkout(cart.id, "x@y.com", "tok_fail")
+    v.refresh_from_db()
+    assert v.stock == 5 and Order.objects.count() == 0 and cart.items.count() == 1
+
+
+def test_empty_cart():
+    with pytest.raises(EmptyCart):
+        checkout(Cart.objects.create().id, "x@y.com", "tok_ok")
+
+
+def test_checkout_twice_does_not_double_charge(make_product):
+    v = make_product(stock=5).variants.get()
+    cart = cart_with((v, 2))
+    checkout(cart.id, "x@y.com", "tok_ok")
+    with pytest.raises(EmptyCart):
+        checkout(cart.id, "x@y.com", "tok_ok")
+    v.refresh_from_db()
+    assert v.stock == 3
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_checkouts_never_oversell(make_product):
+    """10 buyers race for 3 units: exactly 3 succeed and stock ends at 0, never negative."""
+    v = make_product(stock=3).variants.get()
+    carts = [cart_with((v, 1)).id for _ in range(10)]
+    outcomes, barrier = [], threading.Barrier(len(carts))
+
+    def buy(cart_id):
+        try:
+            barrier.wait()
+            checkout(cart_id, "x@y.com", "tok_ok")
+            outcomes.append("ok")
+        except InsufficientStock:
+            outcomes.append("no_stock")
+        finally:
+            db.connections.close_all()
+
+    threads = [threading.Thread(target=buy, args=(c,)) for c in carts]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+
+    assert sorted(outcomes) == ["no_stock"] * 7 + ["ok"] * 3
+    assert Variant.objects.get(pk=v.pk).stock == 0
+    assert Order.objects.count() == 3
+
+
+# ---- HTTP layer -------------------------------------------------------------
+
+def test_api_full_flow(make_product):
+    v = make_product(prices=(80,), stock=4).variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    r = c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 2}, format="json")
+    assert r.status_code == 201 and r.json()["items"][0]["quantity"] == 2
+
+    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com"}, format="json")
+    assert r.status_code == 201
+    order = r.json()
+    assert order["status"] == "paid" and order["total"] == "160.00"
+    assert c.get(f"/api/orders/{order['id']}/").json()["items"][0]["sku"] == v.sku
+
+
+def test_api_insufficient_stock_returns_409(make_product):
+    v = make_product(stock=1).variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 5}, format="json")
+    r = c.post(f"/api/carts/{cart_id}/checkout/", {"email": "a@b.com"}, format="json")
+    assert r.status_code == 409
+    assert r.json()["shortages"][0]["available"] == 1
+
+
+def test_api_declined_payment_returns_402(make_product):
+    v = make_product(stock=3).variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 1}, format="json")
+    r = c.post(f"/api/carts/{cart_id}/checkout/",
+               {"email": "a@b.com", "payment_token": "tok_fail"}, format="json")
+    assert r.status_code == 402
+    v.refresh_from_db()
+    assert v.stock == 3
+
+
+def test_api_cannot_add_draft_product(make_product):
+    v = make_product(status="draft").variants.get()
+    c = APIClient()
+    cart_id = c.post("/api/carts/").json()["id"]
+    r = c.post(f"/api/carts/{cart_id}/items/", {"variant": v.id, "quantity": 1}, format="json")
+    assert r.status_code == 400
