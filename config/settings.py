@@ -100,4 +100,4 @@ PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", "orders.payments.FakePaymentGateway")
 
 # --- AI (Claude) ---
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", "")
-ANTHROPIC_MODEL = env("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+ANTHROPIC_MODEL = env("ANTHROPIC_MODEL", "claude-opus-5-5")
