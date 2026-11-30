@@ -33,7 +33,7 @@ class AddItemSerializer(serializers.Serializer):
 
 class CheckoutSerializer(serializers.Serializer):
     email = serializers.EmailField()
-    payment_token = serializers.CharField()  # provider token; fake gateway: tok_ok / tok_fail
+    payment_token = serializers.CharField(max_length=255)  # provider token; fake gateway: tok_ok / tok_fail
 
 
 class OrderItemSerializer(serializers.ModelSerializer):

@@ -19,6 +19,7 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
 
     queryset = Cart.objects.prefetch_related("items__variant__product")
     serializer_class = CartSerializer
+    throttle_scope = None  # per-action override on `checkout` (see config.settings rates)
 
     @action(detail=True, methods=["post"], url_path="items")
     def add_item(self, request, pk=None):
@@ -44,7 +45,7 @@ class CartViewSet(mixins.CreateModelMixin, mixins.RetrieveModelMixin, viewsets.G
         get_object_or_404(CartItem, cart=cart, variant_id=variant_id).delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], throttle_scope="checkout")
     def checkout(self, request, pk=None):
         s = CheckoutSerializer(data=request.data)
         s.is_valid(raise_exception=True)

@@ -210,7 +210,7 @@ def generate_draft(product):
             fallbacks="default",
         )
     except anthropic.APIError as exc:
-        raise AIError(f"Claude API error: {exc}") from exc
+        raise AIError(f"Claude API error ({type(exc).__name__})") from exc
 
     result = _parse(response)
     return ProductDraft.objects.create(

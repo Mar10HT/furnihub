@@ -29,4 +29,10 @@ class ProductDraft(models.Model):
 
     class Meta:
         indexes = [models.Index(fields=["status", "-created_at"], name="draft_status_created_idx")]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["product"], condition=models.Q(status="pending"),
+                name="uniq_pending_draft_per_product",
+            )
+        ]
         ordering = ["-id"]

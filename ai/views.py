@@ -1,4 +1,4 @@
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from rest_framework.generics import get_object_or_404
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -39,6 +39,9 @@ class ProductDraftViewSet(
             )
         try:
             draft = generate_draft(product)
+        except IntegrityError:  # a parallel request created the pending draft first
+            return Response({"detail": "This product already has a pending draft; review it first"},
+                            status=status.HTTP_409_CONFLICT)
         except AIUnavailable as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except AIError as exc:

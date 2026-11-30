@@ -248,3 +248,19 @@ def test_reviewer_edits_are_validated(admin_client, dirty_product, monkeypatch):
                              format="json").status_code == 400
     assert admin_client.post(f"/api/ai/drafts/{did}/approve/", {"attributes": {"width_cm": "x"}},
                              format="json").status_code == 400
+
+
+def test_pending_draft_uniqueness_is_enforced_by_the_database(dirty_product):
+    from django.db import IntegrityError, transaction
+    base = dict(product=dirty_product, source={}, description="d", category="c", model="m")
+    ProductDraft.objects.create(**base)
+    with pytest.raises(IntegrityError), transaction.atomic():
+        ProductDraft.objects.create(**base)
+    ProductDraft.objects.create(**base, status="rejected")  # only *pending* is unique
+
+
+def test_provider_error_text_is_not_leaked(admin_client, dirty_product, monkeypatch):
+    err = anthropic.APIConnectionError(request=SimpleNamespace())
+    use(monkeypatch, FakeClient(error=err))
+    r = admin_client.post("/api/ai/drafts/", {"product": dirty_product.id}, format="json")
+    assert r.status_code == 502 and r.json()["detail"] == "Claude API error (APIConnectionError)"

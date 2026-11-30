@@ -12,6 +12,9 @@ class RangeSerializer(serializers.Serializer):
     limit = serializers.IntegerField(required=False, min_value=1, max_value=100, default=10)
 
     def validate(self, attrs):
+        for key in ("date_from", "date_to"):
+            if attrs.get(key) and not 1970 <= attrs[key].year <= 9998:
+                raise serializers.ValidationError({key: "year must be between 1970 and 9998"})
         if attrs.get("date_from") and attrs.get("date_to") and attrs["date_from"] > attrs["date_to"]:
             raise serializers.ValidationError("`from` must not be after `to`")
         return attrs

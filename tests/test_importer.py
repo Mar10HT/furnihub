@@ -201,3 +201,24 @@ def test_async_task_refuses_paths_outside_import_dir(vendor, tmp_path, settings)
     (safe / "link.csv").symlink_to(outside)
     with pytest.raises(ValueError, match="outside"):
         import_vendor_file(vendor.id, "link.csv")
+
+
+def test_huge_exponent_stock_is_rejected_fast(vendor, tmp_path):
+    import time
+
+    t = time.perf_counter()
+    r = import_file(vendor, write(tmp_path, HEADER + "E1,Exp,,c,active,E1-A,,,1,1e9999999\n"))
+    assert r.skipped == 1 and time.perf_counter() - t < 1
+
+
+def test_oversized_csv_field_is_a_clean_error(tmp_path):
+    import csv as _csv
+    from django.core.management.base import CommandError
+
+    _csv.field_size_limit(1000)
+    try:
+        p = write(tmp_path, HEADER + f"B1,{'x' * 5000},,c,active,B1-A,,,1,1\n")
+        with pytest.raises(CommandError, match="Could not read"):
+            call_command("import_vendor", str(p), "--vendor", "V")
+    finally:
+        _csv.field_size_limit(131072)

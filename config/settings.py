@@ -37,6 +37,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "config.middleware.MaxBodySizeMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
@@ -92,7 +93,21 @@ STATIC_URL = "static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
+_THROTTLE_OFF = "pytest" in sys.modules  # the suite fires hundreds of requests from one "IP"
 REST_FRAMEWORK = {
+    "EXCEPTION_HANDLER": "config.api.exception_handler",
+    # Session auth only: HTTP Basic would allow unthrottled password guessing against staff endpoints.
+    "DEFAULT_AUTHENTICATION_CLASSES": ["rest_framework.authentication.SessionAuthentication"],
+    "DEFAULT_THROTTLE_CLASSES": [
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
+        "rest_framework.throttling.ScopedRateThrottle",
+    ],
+    "DEFAULT_THROTTLE_RATES": {
+        "anon": "100000/min" if _THROTTLE_OFF else "120/min",
+        "user": "100000/min" if _THROTTLE_OFF else "600/min",
+        "checkout": "100000/min" if _THROTTLE_OFF else "10/min",
+    },
     "DEFAULT_PAGINATION_CLASS": "catalog.pagination.StandardPagination",
     "PAGE_SIZE": 25,
     "DEFAULT_FILTER_BACKENDS": [
@@ -103,7 +118,12 @@ REST_FRAMEWORK = {
 }
 
 # --- Payments (swap the dotted path for a real gateway in production) ---
-PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", "orders.payments.FakePaymentGateway")
+# The fake gateway approves everything: it is only the default in local development.
+PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", "orders.payments.FakePaymentGateway" if _DEV else None)
+if not PAYMENT_GATEWAY:
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured("Set PAYMENT_GATEWAY to a real gateway class (the fake one is dev-only)")
 
 # --- AI (Claude) ---
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", "")

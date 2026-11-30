@@ -61,7 +61,10 @@ def read_rows(path, file_format):
         return
     delimiter = "\t" if file_format == Vendor.FileFormat.TSV else ","
     with path.open(newline="", encoding="utf-8-sig") as fh:
-        yield from csv.DictReader(fh, delimiter=delimiter)
+        try:
+            yield from csv.DictReader(fh, delimiter=delimiter)
+        except csv.Error as exc:  # e.g. a field larger than the csv limit
+            raise ValueError(f"CSV error {exc}") from exc
 
 
 def _text(value, name, max_len):
@@ -103,11 +106,12 @@ def clean_row(raw):
         stock_dec = Decimal(raw_stock)
     except InvalidOperation:
         raise ValueError(f"invalid stock {raw_stock!r}")
-    if not stock_dec.is_finite() or stock_dec != stock_dec.to_integral_value():
+    # Range-check while it is still a Decimal: int("1e999999") would build a huge integer (CPU DoS).
+    if not stock_dec.is_finite() or stock_dec < 0 or stock_dec > MAX_STOCK:
+        raise ValueError(f"stock out of range {raw_stock!r}")
+    if stock_dec != stock_dec.to_integral_value():
         raise ValueError(f"invalid stock {raw_stock!r}")
     stock = int(stock_dec)
-    if stock < 0 or stock > MAX_STOCK:
-        raise ValueError(f"stock out of range {raw_stock!r}")
 
     status = _text(row.get("status"), "status", 12).lower() or Product.Status.ACTIVE
     if status not in VALID_STATUS:

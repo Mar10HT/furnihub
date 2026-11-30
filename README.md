@@ -34,7 +34,8 @@ pytest                      # needs a reachable Postgres
 Set `ANTHROPIC_API_KEY` to enable the AI endpoint (it returns 503 without one).
 
 Secure by default: with `DJANGO_DEBUG` unset the app runs with `DEBUG=False`, only `localhost` allowed and
-refuses to start without `DJANGO_SECRET_KEY`. Compose sets `DJANGO_DEBUG=1` for local development.
+refuses to start without `DJANGO_SECRET_KEY` and `PAYMENT_GATEWAY` (the fake gateway approves everything,
+so it is only the default in local development). Compose sets `DJANGO_DEBUG=1` for local development.
 
 ## What is in here
 
@@ -105,6 +106,10 @@ curl -X POST localhost:8000/api/carts/<id>/checkout/ -H 'Content-Type: applicati
 ```
 
 ### 4. AI cleanup (Claude)
+> **Optional and not exercised against the real API.** The feature is disabled (503) unless `ANTHROPIC_API_KEY`
+> is set, and it was tested only with a mocked Anthropic client (the tests also check the request against the
+> real SDK signature).
+
 `POST /api/ai/drafts/ {"product": <id>}` sends the product's dirty data to Claude and stores the
 answer (clean description, suggested category, normalised attributes, confidence, issues for the
 reviewer) as a **pending draft**. A staff user approves (optionally editing) or rejects it; only
@@ -137,11 +142,20 @@ statement). Pending orders are not counted as revenue; money is returned as stri
   `(order status, created_at)`; unique `(vendor, sku)` and `(product, sku)` power the importer's upsert.
 - **No N+1:** listing annotates min/max price and stock in one query with `select_related`; detail uses
   `prefetch_related`. Tests assert the query count is constant as the catalog grows.
-- **Tests:** `pytest` → 86 tests covering the importer (idempotency, invalid rows, batching, JSON,
+- **Tests:** `pytest` → 97 tests covering the importer (idempotency, invalid rows, batching, JSON,
   Celery), checkout (success, insufficient stock, payment failure, concurrency, HTTP codes), the AI
   endpoint with a mocked Anthropic client, the catalog API and the reports.
 
+## Hardening done in review
+API bodies are capped at 64 KB and absurdly nested JSON returns 400; anonymous/user/checkout throttling is on
+(`120/min`, `600/min`, `10/min`); staff routes use session auth only (no HTTP Basic password guessing);
+importer stock/price values are bounded before conversion (no exponent CPU bombs); the Celery task only reads
+under `IMPORT_DIR`; one pending AI draft per product is enforced by a partial unique index.
+
 ## Trade-offs and what I would do next
+- Deployment hardening is not done: the Dockerfile runs as root with the dev server and dev dependencies,
+  compose uses `DEBUG=1` and a default Postgres password, and there is no HSTS/secure-cookie config
+  (`manage.py check --deploy`). Throttle counters live in the per-process cache; use Redis in production.
 - The fake payment is charged **inside** the DB transaction, which is simple and all-or-nothing but
   holds row locks during the call. With a real gateway I would reserve stock + create a `pending`
   order, charge outside the transaction, then confirm or release (this is why `pending` exists).
