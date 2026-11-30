@@ -75,3 +75,24 @@ def test_reports_are_staff_only(sales):
 
 def test_bad_date_is_400(admin_client):
     assert admin_client.get("/api/reports/sales-by-day/", {"from": "nope"}).status_code == 400
+
+
+def test_date_range_is_inclusive_on_both_ends(admin_client, sales):
+    data = admin_client.get("/api/reports/sales-by-day/", {"from": "2026-11-01", "to": "2026-11-01"}).json()
+    assert [d["day"] for d in data] == ["2026-11-01"]
+
+
+def test_inverted_range_is_400(admin_client):
+    r = admin_client.get("/api/reports/sales-by-day/", {"from": "2026-11-05", "to": "2026-11-01"})
+    assert r.status_code == 400
+
+
+def test_non_staff_user_is_forbidden():
+    c = APIClient()
+    c.force_authenticate(get_user_model().objects.create_user("shopper", password="x"))
+    assert c.get("/api/reports/top-products/").status_code == 403
+
+
+def test_empty_reports_return_empty_lists(admin_client):
+    assert admin_client.get("/api/reports/sales-by-day/").json() == []
+    assert admin_client.get("/api/reports/top-products/").json() == []

@@ -11,6 +11,11 @@ class RangeSerializer(serializers.Serializer):
     date_to = serializers.DateField(required=False)
     limit = serializers.IntegerField(required=False, min_value=1, max_value=100, default=10)
 
+    def validate(self, attrs):
+        if attrs.get("date_from") and attrs.get("date_to") and attrs["date_from"] > attrs["date_to"]:
+            raise serializers.ValidationError("`from` must not be after `to`")
+        return attrs
+
 
 def _money(rows):
     """Money goes out as strings, never floats."""

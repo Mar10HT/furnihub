@@ -2,7 +2,10 @@ from django.db.models import Case, Max, Min, Sum, Value, When, BooleanField
 from django.db.models.functions import Coalesce
 from rest_framework import viewsets
 
-from .filters import ProductFilter
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework.filters import SearchFilter
+
+from .filters import ProductFilter, StableOrderingFilter
 from .models import Product, Vendor
 from .serializers import (
     ProductDetailSerializer,
@@ -26,6 +29,7 @@ class ProductViewSet(viewsets.ReadOnlyModelViewSet):
     """
 
     filterset_class = ProductFilter
+    filter_backends = [DjangoFilterBackend, SearchFilter, StableOrderingFilter]
     search_fields = ["name", "sku", "description"]
     ordering_fields = ["name", "min_price", "created_at"]
     ordering = ["id"]

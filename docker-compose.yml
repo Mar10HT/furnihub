@@ -19,6 +19,7 @@ services:
   web:
     build: .
     environment:
+      DJANGO_DEBUG: "1"  # local development; set a real DJANGO_SECRET_KEY and DEBUG=0 to deploy
       CELERY_BROKER_URL: redis://redis:6379/0
       POSTGRES_DB: muebles
       POSTGRES_USER: postgres
@@ -39,6 +40,7 @@ services:
     build: .
     command: celery -A config worker -l info
     environment:
+      DJANGO_DEBUG: "1"
       CELERY_BROKER_URL: redis://redis:6379/0
       POSTGRES_DB: muebles
       POSTGRES_USER: postgres

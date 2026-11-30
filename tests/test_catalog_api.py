@@ -87,3 +87,23 @@ def test_detail_has_constant_query_count(client, make_product):
     with CaptureQueriesContext(connection) as ctx:
         client.get(f"{URL}{p.id}/")
     assert len(ctx) <= 3  # product(+vendor join) + variants prefetch (+count)
+
+
+def test_price_range_must_match_a_single_variant(client, make_product):
+    make_product(sku="A", name="Split", prices=(10, 100))   # nothing between 40 and 60
+    make_product(sku="B", name="Hit", prices=(10, 50))
+    assert names(client.get(URL, {"min_price": 40, "max_price": 60})) == ["Hit"]
+    assert names(client.get(URL, {"min_price": 40})) == ["Split", "Hit"]  # 100 / 50 are >= 40
+
+
+def test_ordering_is_stable_across_pages_and_nulls_go_last(client, make_product):
+    for i in range(6):
+        make_product(sku=f"T{i}", name=f"Tied {i}", prices=(50,))  # identical prices
+    make_product(sku="N", name="No variants", prices=())
+    seen = []
+    for page in (1, 2, 3):
+        r = client.get(URL, {"ordering": "-min_price", "page_size": 3, "page": page})
+        if r.status_code == 200:
+            seen += names(r)
+    assert len(seen) == len(set(seen)) == 7          # no repeats, no gaps
+    assert seen[-1] == "No variants"                 # NULL price last, even when descending

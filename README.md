@@ -25,13 +25,16 @@ API at http://localhost:8000/api/ · admin at http://localhost:8000/admin/
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-cp .env.example .env        # POSTGRES_* variables; export them or use your shell's env loader
+cp .env.example .env        # then export its variables (DJANGO_DEBUG=1 for local use, POSTGRES_*, ...)
 python manage.py migrate
 python manage.py runserver
 pytest                      # needs a reachable Postgres
 ```
 
 Set `ANTHROPIC_API_KEY` to enable the AI endpoint (it returns 503 without one).
+
+Secure by default: with `DJANGO_DEBUG` unset the app runs with `DEBUG=False`, only `localhost` allowed and
+refuses to start without `DJANGO_SECRET_KEY`. Compose sets `DJANGO_DEBUG=1` for local development.
 
 ## What is in here
 
@@ -67,7 +70,17 @@ Measured on a laptop-class container with local Postgres, 50,000 rows (16,644 pr
 ```
 (The `~4` on the first run are products whose variants straddle two batches.)
 
-Add `--async` to queue it on Celery. CSV, TSV and JSON are supported (the vendor's `file_format`).
+Add `--async` to queue it on Celery (the file must live under `IMPORT_DIR`, default `./data`).
+CSV, TSV and JSON are supported; the format is the `--format` flag, else the file extension, else the
+vendor's default.
+
+Import rules worth knowing:
+- A bad row (NaN price, overflowing stock, non-text JSON values, over-long SKU...) is skipped and reported;
+  it never aborts the file. The command exits non-zero if *every* row is skipped.
+- `status` only applies to new products, so archiving a product in the shop survives the next sync.
+- Products whose AI cleanup was approved (`content_locked`) keep their name/description/category; their
+  variants (price, stock) still sync.
+- Rows are written in key order so imports and checkouts lock rows consistently.
 
 ### 3. Checkout
 `orders.services.checkout()` runs in **one transaction**:
@@ -77,7 +90,8 @@ Add `--async` to queue it on Celery. CSV, TSV and JSON are supported (the vendor
    changing anything;
 4. decrement stock, create the order with price/name snapshots, charge the (fake) gateway.
 
-A declined card (token `tok_fail`, HTTP 402) rolls back the stock and the order too.
+A declined card (token `tok_fail`, HTTP 402) rolls back the stock and the order too. Checkout also re-checks
+that every product is still active (409 otherwise) and only clears the cart items it charged for.
 `tests/test_checkout.py` has a threaded test (10 buyers, 3 units → exactly 3 succeed, stock ends at
 0). I checked that test fails when the locks are removed, so it does detect the race.
 
@@ -86,7 +100,8 @@ curl -X POST localhost:8000/api/carts/                                   # -> {"
 curl -X POST localhost:8000/api/carts/<id>/items/ -H 'Content-Type: application/json' \
      -d '{"variant": 1, "quantity": 2}'
 curl -X POST localhost:8000/api/carts/<id>/checkout/ -H 'Content-Type: application/json' \
-     -d '{"email": "me@example.com"}'
+     -d '{"email": "me@example.com", "payment_token": "tok_ok"}'   # tok_fail = declined card
+# the response carries a `public_id`; GET /api/orders/<public_id>/ (orders are not listable or guessable)
 ```
 
 ### 4. AI cleanup (Claude)
@@ -101,8 +116,12 @@ Decisions:
   before anything is stored. Unusable output (bad JSON, refusal, truncation) returns 502 and stores
   nothing.
 - **No invented specs.** Unknown attributes must be `null`; contradictions go to `issues`.
-- **Vendor text is untrusted.** It travels as data in the user turn, never in the system prompt, and
-  the model is told to ignore instructions inside it (covered by a test).
+- **Vendor text is untrusted.** It travels as JSON data in the user turn, never in the system prompt;
+  `<`, `>` and `&` are escaped so it cannot close the `<product_data>` block, and the model is told to
+  ignore instructions inside it (covered by tests).
+- **Output is re-validated field by field** (types, ranges, whitelisted attributes, HTML stripped), and
+  approval refuses a draft if the product changed since it was generated. Approving sets
+  `content_locked` so the next vendor import keeps the reviewed text. One pending draft per product.
 - **Server-side fallbacks** are enabled so a safety-classifier refusal retries on a fallback model.
 - Model is configurable (`ANTHROPIC_MODEL`, default `claude-opus-5-5`); the tests mock the client.
 
@@ -118,7 +137,7 @@ statement). Pending orders are not counted as revenue; money is returned as stri
   `(order status, created_at)`; unique `(vendor, sku)` and `(product, sku)` power the importer's upsert.
 - **No N+1:** listing annotates min/max price and stock in one query with `select_related`; detail uses
   `prefetch_related`. Tests assert the query count is constant as the catalog grows.
-- **Tests:** `pytest` → 47 tests covering the importer (idempotency, invalid rows, batching, JSON,
+- **Tests:** `pytest` → 86 tests covering the importer (idempotency, invalid rows, batching, JSON,
   Celery), checkout (success, insufficient stock, payment failure, concurrency, HTTP codes), the AI
   endpoint with a mocked Anthropic client, the catalog API and the reports.
 
@@ -127,8 +146,12 @@ statement). Pending orders are not counted as revenue; money is returned as stri
   holds row locks during the call. With a real gateway I would reserve stock + create a `pending`
   order, charge outside the transaction, then confirm or release (this is why `pending` exists).
 - Search uses `icontains`. At real scale: Postgres full-text or `pg_trgm` GIN indexes.
-- A vendor re-import overwrites name/description/category, so it also overwrites approved AI cleanup
-  until the importer learns to respect curated fields.
-- Carts are anonymous (UUID in the URL); there is no customer auth, and staff endpoints use DRF's
-  default session/basic authentication.
+- Products or variants that disappear from a vendor file are not deactivated or zeroed (the import is an
+  upsert, not a mirror). A "sync" mode would be the next step. The import also writes the file's absolute
+  `stock`, so units sold since the file was produced are restocked; a delta policy would be safer.
+- A second checkout of an already-paid cart returns 400 "Cart is empty" instead of the original order;
+  an idempotency key would make client retries seamless.
+- JSON feeds are read whole (CSV/TSV stream); use JSON Lines/`ijson` for very large JSON.
+- Carts are anonymous (UUID in the URL) and orders are read through an unguessable `public_id`; there is
+  no customer auth, no throttling, and staff endpoints use DRF's default session/basic authentication.
 - The AI endpoint is synchronous; at volume it should be a Celery task or the Batch API.

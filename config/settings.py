@@ -1,5 +1,6 @@
 """Django settings. Everything environment-specific comes from env vars."""
 import os
+import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -9,9 +10,15 @@ def env(name, default=None):
     return os.environ.get(name, default)
 
 
-SECRET_KEY = env("DJANGO_SECRET_KEY", "dev-only-insecure-key-change-me")
-DEBUG = env("DJANGO_DEBUG", "1") == "1"
-ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS", "*").split(",")
+# Secure by default: DEBUG is off unless DJANGO_DEBUG=1 (docker-compose / .env.example set it).
+DEBUG = env("DJANGO_DEBUG", "0") == "1"
+_DEV = DEBUG or "pytest" in sys.modules
+SECRET_KEY = env("DJANGO_SECRET_KEY", "dev-only-insecure-key-change-me" if _DEV else None)
+if not SECRET_KEY:
+    from django.core.exceptions import ImproperlyConfigured
+
+    raise ImproperlyConfigured("Set DJANGO_SECRET_KEY (or DJANGO_DEBUG=1 for local development)")
+ALLOWED_HOSTS = env("DJANGO_ALLOWED_HOSTS", "*" if _DEV else "localhost,127.0.0.1").split(",")
 
 INSTALLED_APPS = [
     "django.contrib.admin",
