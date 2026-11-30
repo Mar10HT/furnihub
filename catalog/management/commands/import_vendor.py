@@ -18,6 +18,8 @@ class Command(BaseCommand):
         parser.add_argument("--format", choices=["csv", "tsv", "json"],
                             help="File format; defaults to the vendor's, or the file extension")
         parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+        parser.add_argument("--async", dest="run_async", action="store_true",
+                            help="Queue the import on Celery instead of running it here")
 
     def handle(self, *args, **opts):
         path = Path(opts["file"])
@@ -32,6 +34,13 @@ class Command(BaseCommand):
             vendor.save(update_fields=["file_format"])
         if created:
             self.stdout.write(f"Created vendor {vendor.name!r} ({vendor.file_format})")
+
+        if opts["run_async"]:
+            from catalog.tasks import import_vendor_file
+
+            job = import_vendor_file.delay(vendor.id, str(path.resolve()))
+            self.stdout.write(self.style.SUCCESS(f"Queued import task {job.id}"))
+            return
 
         started = time.perf_counter()
         r = import_file(vendor, path, batch_size=opts["batch_size"])

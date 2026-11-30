@@ -101,3 +101,8 @@ PAYMENT_GATEWAY = env("PAYMENT_GATEWAY", "orders.payments.FakePaymentGateway")
 # --- AI (Claude) ---
 ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", "")
 ANTHROPIC_MODEL = env("ANTHROPIC_MODEL", "claude-opus-5-5")
+
+# --- Celery / Redis (background imports) ---
+CELERY_BROKER_URL = env("CELERY_BROKER_URL", "redis://localhost:6379/0")
+CELERY_TASK_ALWAYS_EAGER = env("CELERY_TASK_ALWAYS_EAGER", "0") == "1"  # tests / no-Redis dev
+CELERY_TASK_ACKS_LATE = True

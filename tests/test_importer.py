@@ -84,3 +84,19 @@ def test_management_command(tmp_path):
     call_command("import_vendor", str(path), "--vendor", "Nuevo", stdout=out)
     assert Product.objects.count() == 2
     assert "products: +0 ~2" in out.getvalue().splitlines()[-1]
+
+
+def test_celery_task_runs_import(vendor, tmp_path, settings):
+    from catalog.tasks import import_vendor_file
+
+    settings.CELERY_TASK_ALWAYS_EAGER = True
+    result = import_vendor_file.delay(vendor.id, str(write(tmp_path, CSV)))
+    assert result.get()["products"] == [2, 0]
+    assert Product.objects.count() == 2
+
+
+def test_command_async_flag_queues_task(tmp_path, settings):
+    settings.CELERY_TASK_ALWAYS_EAGER = True
+    out = StringIO()
+    call_command("import_vendor", str(write(tmp_path, CSV)), "--vendor", "Async", "--async", stdout=out)
+    assert "Queued import task" in out.getvalue() and Product.objects.count() == 2

@@ -13,9 +13,13 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: redis:7-alpine
+
   web:
     build: .
     environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
       POSTGRES_DB: muebles
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
@@ -28,6 +32,25 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_started
+
+  worker:
+    build: .
+    command: celery -A config worker -l info
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      POSTGRES_DB: muebles
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST: db
+    volumes:
+      - .:/app
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
 
 volumes:
   pgdata:
