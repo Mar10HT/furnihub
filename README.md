@@ -1,1 +1,134 @@
 # furnihub
+
+A small furniture e-commerce backend: **catalog API, vendor imports, atomic checkout, AI-assisted
+product cleanup and sales reports.** Django + DRF + PostgreSQL, tested with pytest.
+
+It is intentionally small, but it touches the same problems as a real catalog platform: keeping a
+large catalog in sync with supplier files, never overselling stock, and using an LLM without letting
+it write to production data unsupervised.
+
+## Run it (one command)
+
+```bash
+docker compose up --build
+```
+
+API at http://localhost:8000/api/ · admin at http://localhost:8000/admin/
+(`docker compose exec web python manage.py createsuperuser` to log in).
+
+> The compose file starts Postgres, Redis, the web app and a Celery worker. I could not run Docker in
+> the environment where this was built, so the compose setup is untested; everything else (the
+> app, the migrations and all tests) was run against a real PostgreSQL 16.
+
+### Without Docker
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+cp .env.example .env        # POSTGRES_* variables; export them or use your shell's env loader
+python manage.py migrate
+python manage.py runserver
+pytest                      # needs a reachable Postgres
+```
+
+Set `ANTHROPIC_API_KEY` to enable the AI endpoint (it returns 503 without one).
+
+## What is in here
+
+| Area | Where | Endpoints / commands |
+|---|---|---|
+| Catalog API | `catalog/` | `GET /api/products/`, `/api/products/{id}/`, `/api/vendors/` |
+| Vendor importer | `catalog/importer.py` | `python manage.py import_vendor file.csv --vendor "Name"` |
+| Carts and checkout | `orders/` | `POST /api/carts/`, `/items/`, `/checkout/`, `GET /api/orders/{id}/` |
+| AI cleanup | `ai/` | `POST /api/ai/drafts/`, `/{id}/approve/`, `/{id}/reject/` (staff) |
+| Reports | `reports/` | `GET /api/reports/sales-by-day/`, `/top-products/` (staff) |
+
+Models: `Vendor`, `Product`, `Variant`, `Cart`/`CartItem`, `Order`/`OrderItem`
+(`pending → paid → shipped`), `ProductDraft`.
+
+### 1. Catalog API
+Filters `?category=` `?vendor=<id>` `?min_price=` `?max_price=`, search `?search=` (name, SKU,
+description), ordering `?ordering=min_price`, pagination `?page=&page_size=` (max 100). Only `active`
+products are public.
+
+![Catalog list](docs/screenshots/catalog-list.png)
+![Product detail](docs/screenshots/product-detail.png)
+
+### 2. Vendor importer
+```bash
+python scripts/generate_vendor_csv.py data/vendor.csv --rows 50000
+python manage.py import_vendor data/vendor.csv --vendor "Maderas del Sur"
+```
+Measured on a laptop-class container with local Postgres, 50,000 rows (16,644 products):
+
+```
+50000 rows in 5.2s | products: +16644 ~4 | variants: +50000 ~0 | skipped: 0   # first run
+50000 rows in 5.5s | products: +0 ~16648  | variants: +0 ~50000 | skipped: 0   # second run: no duplicates
+```
+(The `~4` on the first run are products whose variants straddle two batches.)
+
+Add `--async` to queue it on Celery. CSV, TSV and JSON are supported (the vendor's `file_format`).
+
+### 3. Checkout
+`orders.services.checkout()` runs in **one transaction**:
+1. lock the cart row (a double submit serialises and the second one finds an empty cart);
+2. lock the variant rows with `SELECT ... FOR UPDATE`, ordered by id to avoid deadlocks;
+3. verify stock against the *locked* values and fail with a per-item report (HTTP 409) before
+   changing anything;
+4. decrement stock, create the order with price/name snapshots, charge the (fake) gateway.
+
+A declined card (token `tok_fail`, HTTP 402) rolls back the stock and the order too.
+`tests/test_checkout.py` has a threaded test (10 buyers, 3 units → exactly 3 succeed, stock ends at
+0). I checked that test fails when the locks are removed, so it does detect the race.
+
+```bash
+curl -X POST localhost:8000/api/carts/                                   # -> {"id": "<uuid>"}
+curl -X POST localhost:8000/api/carts/<id>/items/ -H 'Content-Type: application/json' \
+     -d '{"variant": 1, "quantity": 2}'
+curl -X POST localhost:8000/api/carts/<id>/checkout/ -H 'Content-Type: application/json' \
+     -d '{"email": "me@example.com"}'
+```
+
+### 4. AI cleanup (Claude)
+`POST /api/ai/drafts/ {"product": <id>}` sends the product's dirty data to Claude and stores the
+answer (clean description, suggested category, normalised attributes, confidence, issues for the
+reviewer) as a **pending draft**. A staff user approves (optionally editing) or rejects it; only
+approval writes to the product.
+
+Decisions:
+- **Human in the loop.** The model suggests, a person decides. Drafts keep the raw input for audit.
+- **Structured output** with a JSON schema (`output_config.format`), plus server-side re-validation
+  before anything is stored. Unusable output (bad JSON, refusal, truncation) returns 502 and stores
+  nothing.
+- **No invented specs.** Unknown attributes must be `null`; contradictions go to `issues`.
+- **Vendor text is untrusted.** It travels as data in the user turn, never in the system prompt, and
+  the model is told to ignore instructions inside it (covered by a test).
+- **Server-side fallbacks** are enabled so a safety-classifier refusal retries on a fallback model.
+- Model is configurable (`ANTHROPIC_MODEL`, default `claude-opus-5-5`); the tests mock the client.
+
+### 5. Reports
+Staff-only, one aggregated query each (`TruncDate` + `Sum`/`Count`; a test asserts a single SQL
+statement). Pending orders are not counted as revenue; money is returned as strings.
+
+![Sales by day](docs/screenshots/report-sales-by-day.png)
+![Top products](docs/screenshots/report-top-products.png)
+
+## Quality notes
+- **Indexes** on what is filtered: `(status, category)`, `(vendor, status)`, `name`, variant `price`,
+  `(order status, created_at)`; unique `(vendor, sku)` and `(product, sku)` power the importer's upsert.
+- **No N+1:** listing annotates min/max price and stock in one query with `select_related`; detail uses
+  `prefetch_related`. Tests assert the query count is constant as the catalog grows.
+- **Tests:** `pytest` → 47 tests covering the importer (idempotency, invalid rows, batching, JSON,
+  Celery), checkout (success, insufficient stock, payment failure, concurrency, HTTP codes), the AI
+  endpoint with a mocked Anthropic client, the catalog API and the reports.
+
+## Trade-offs and what I would do next
+- The fake payment is charged **inside** the DB transaction, which is simple and all-or-nothing but
+  holds row locks during the call. With a real gateway I would reserve stock + create a `pending`
+  order, charge outside the transaction, then confirm or release (this is why `pending` exists).
+- Search uses `icontains`. At real scale: Postgres full-text or `pg_trgm` GIN indexes.
+- A vendor re-import overwrites name/description/category, so it also overwrites approved AI cleanup
+  until the importer learns to respect curated fields.
+- Carts are anonymous (UUID in the URL); there is no customer auth, and staff endpoints use DRF's
+  default session/basic authentication.
+- The AI endpoint is synchronous; at volume it should be a Celery task or the Batch API.
